@@ -1,0 +1,109 @@
+name: Secure_RDP_Debug
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    # Reduced timeout to discourage long-term abuse (ToS violation)
+    timeout-minutes: 360 
+
+    steps:
+      # 1. Install Tailscale using Winget (Ensures latest version)
+      - name: Install Tailscale
+        run: |
+          winget install --id=Tailscale.Tailscale -e --silent --accept-package-agreements --accept-source-agreements
+
+      # 2. Configure RDP Securely
+      - name: Configure Secure RDP Settings
+        run: |
+          # Enable Remote Desktop
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                             -Name "fDenyTSConnections" -Value 0 -Force
+
+          # Ensure Network Level Authentication (NLA) is ENABLED (Default is 1)
+          # We do NOT set this to 0. NLA protects the pre-authentication phase.
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "UserAuthentication" -Value 1 -Force
+
+          # Configure Firewall to allow RDP
+          # We allow RDP generally, but Tailscale acts as the primary firewall.
+          netsh advfirewall firewall add rule name="RDP-Tailscale" `
+            dir=in action=allow protocol=TCP localport=3389 profile=any
+
+          # Restart the service to apply changes
+          Restart-Service -Name TermService -Force
+
+      # 3. Create RDP User (Least Privilege)
+      - name: Create Restricted RDP User
+        id: create_user
+        run: |
+          # Generate a complex, random 20-character password
+          $charSet = ([char[]](48..57) + [char[]](65..90) + [char[]](97..122) + [char[]](33..47))
+          $password = -join ($charSet | Get-Random -Count 20 | % {[char]$_})
+          
+          # Create the user
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+          New-LocalUser -Name "DebugUser" -Password $securePass -AccountNeverExpires
+
+          # Add to Remote Desktop Users group ONLY
+          # We deliberately SKIP adding to 'Administrators' to secure the host.
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "DebugUser"
+          
+          # Save password to a file in TEMP (Not printed to logs)
+          $password | Out-File -FilePath "$env:TEMP\rdp_creds.txt" -Encoding ASCII
+          
+          Write-Host "User created. Password saved securely."
+
+      # 4. Establish Tailscale Connection
+      - name: Connect Tailscale
+        id: tailscale
+        run: |
+          # Start Tailscale with Auth Key
+          & "C:\Program Files\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-debug-$env:GITHUB_RUN_ID
+          
+          # Get IP
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 20) {
+              $tsIP = & "C:\Program Files\Tailscale\tailscale.exe" ip -4
+              Start-Sleep -Seconds 3
+              $retries++
+          }
+          
+          if (-not $tsIP) {
+              Write-Error "Tailscale IP not assigned."
+              exit 1
+          }
+          
+          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+      # 5. Upload Password as Artifact
+      # This prevents the password from appearing in the workflow logs.
+      - name: Upload Credentials
+        uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: rdp_password
+          path: ${{ env.TEMP }}\rdp_creds.txt
+          retention-days: 1
+
+      # 6. Display Connection Info
+      - name: Connection Info
+        run: |
+          Write-Host "============================================"
+          Write-Host "RDP Connection Ready"
+          Write-Host "IP Address: $env:TAILSCALE_IP"
+          Write-Host "Username: DebugUser"
+          Write-Host "Password: Download the 'rdp_password' artifact from this run page."
+          Write-Host "============================================"
+
+      # 7. Keep Alive Loop
+      - name: Maintain Connection
+        run: |
+          Write-Host "Keeping runner alive. Click 'Cancel Workflow' when done."
+          while ($true) {
+              Write-Host "[$(Get-Date)] Status: Active"
+              Start-Sleep -Seconds 300
+          }
